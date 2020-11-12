@@ -4,6 +4,8 @@
 #include "clockwork/controller/smart_scheduler.h"
 #include "clockwork/controller/concurrent_infer_and_load_scheduler.h"
 #include "clockwork/controller/infer5/infer5_scheduler.h"
+#include "clockwork/controller/infer_only_scheduler.h"
+#include "clockwork/controller/RL_scheduler.h"
 #include "clockwork/telemetry/controller_request_logger.h"
 #include <csignal>
 #include <sstream>
@@ -219,6 +221,20 @@ int main(int argc, char *argv[]) {
         );
         controller->join();
 		
+    } else if (controller_type == "RL") {
+        Scheduler* scheduler = new RLScheduler();
+        controller::ControllerWithStartupPhase* controller = new controller::ControllerWithStartupPhase(
+            client_requests_listen_port,
+            worker_host_port_pairs,
+            100000000UL, // 10s load stage timeout
+            new controller::ControllerStartup(), // in future the startup type might be customizable
+            scheduler,
+            ControllerRequestTelemetry::log_and_summarize(
+                requests_filename,     // 
+                10000000000UL           // print request summary every 10s
+            )
+        );
+        controller->join();
     } else {
         std::cout << "Invalid controller type " << controller_type << std::endl;
         show_usage();

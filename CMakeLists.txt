@@ -76,6 +76,8 @@ add_library( clockwork
 	src/clockwork/controller/load_tracker.cpp
 	src/clockwork/controller/direct_controller.cpp
 	src/clockwork/controller/scheduler.cpp
+    src/clockwork/controller/infer_only_scheduler.cpp
+    src/clockwork/controller/RL_scheduler.cpp
 	src/clockwork/controller/smart_scheduler.cpp
 	src/clockwork/controller/concurrent_infer_and_load_scheduler.cpp
 	src/clockwork/controller/infer5/load_tracker.cpp
