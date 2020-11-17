@@ -1,0 +1,87 @@
+Bootstrap: library
+From: airl_lab/default/airl_env:tensorflow_original
+
+
+%labels
+    Author szymon.brych@gmail.com
+    Version v0.0.2
+
+%files
+    ./resources/setup.sh /git
+    ./resources/help.sh /workspace
+    	
+%post
+   export LD_LIBRARY_PATH="/workspace/lib:$LD_LIBRARY_PATH"
+
+   cd /git && \
+   rm -rdf sferes2 && \
+   git clone https://gitlab.doc.ic.ac.uk/sb5817/sferes2.git && \
+   mv setup.sh sferes2/ && \
+   cd sferes2 && \
+   git checkout parallel
+
+   #install_utilities
+
+   apt-get update && apt-get install -y \
+   nano \
+   gdb \
+   valgrind \
+   htop
+
+   #====================================================================================================
+   exit 0 #NOTFORFINAL - the lines below this "exit" will be executed only when building the final image
+   #====================================================================================================
+   cd /git/sferes2/exp/
+   git clone https://gitlab.doc.ic.ac.uk/sb5817/ppo_cpp.git
+   cd ppo_cpp
+   cd ../../
+   ./setup.sh
+
+%runscript
+
+    CURPATH=$(pwd)
+
+    EXECUTION_ID=$1
+    JOB_ID=$2
+    GRAPH_PATH=$CURPATH/$3
+
+    # shift parameters by 3
+    shift
+    shift
+    shift
+
+    OPT_ARGS=""
+    for i in "$@"
+    do
+      OPT_ARGS="$OPT_ARGS ${i}"
+    done
+
+    echo $OPT_ARGS
+
+    RESULTS_PATH=$CURPATH/results/$JOB_ID
+
+    mkdir -p $RESULTS_PATH
+
+    # (the -d option allows to define the directory where the results should be stored
+    ARGS="-d $RESULTS_PATH --graph_path $GRAPH_PATH $OPT_ARGS"
+
+    cd /git/sferes2/
+
+    TIMESTAMP=$(date +%Y-%m-%d_%H_%M_%S)_$$
+
+    GLOBAL_ID=${TIMESTAMP}_${EXECUTION_ID}
+
+    OUTPUT_LOG_FILENAME=${GLOBAL_ID}_output_log.txt
+
+    OUTPUT_LOG_PATH=$RESULTS_PATH/$OUTPUT_LOG_FILENAME
+
+    # running the experiment
+    build/exp/ppo_cpp/ppo_cpp $ARGS --id $GLOBAL_ID >> $OUTPUT_LOG_PATH
+    
+
+%help
+    Run following to see help:
+    singularity run --app help *.simg
+
+%apprun help
+    exec /workspace/help.sh
