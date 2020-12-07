@@ -63,7 +63,15 @@ void RLScheduler::Request::timeout(uint64_t now) {
 
 std::vector<unsigned> batch_lookup = {0,1,2,2,4,4,4,4,8,8,8,8,8,8,8,8,16};
 
-RLScheduler::Model::Model(BatchedModelState &state) : id(state.id) {
+RLScheduler::Model::Model(BatchedModelState &state, RLScheduler* Scheduler) : id(state.id) {//WEI
+
+    //RL
+    scheduler = Scheduler;
+    weights_size = state.weights_size;
+    input_size = state.input_size;
+    output_size = state.output_size;
+    weights_transfer_time = state.weights_transfer_time;
+
     // Store initial exec estimates
     for (auto &batch_size : state.supported_batch_sizes) {
         auto it = state.exec_duration.find(batch_size);
@@ -81,24 +89,27 @@ void RLScheduler::Model::enqueue(Request* request) {
     queue.push(request);
 }
 
+//WEI
 void RLScheduler::Model::check_timeouts(GPU* gpu, uint64_t now) {
     while (!queue.empty()) {
         Request* request = queue.front();
         if (request->deadline >= now + estimate(1, gpu->tracker.clock())) break;
-
+        scheduler->pending_rewards -= 1;
         queue.pop();
         request->timeout(now);
         delete request;
     }
 }
 
-RLScheduler::Action* RLScheduler::Model::try_dequeue(GPU* gpu, uint64_t free_at, uint64_t expected_request_id) {
+//WEI
+RLScheduler::Action* RLScheduler::Model::try_dequeue(GPU* gpu, uint64_t free_at, unsigned num_requests, uint64_t earliest, uint64_t latest) {//RL try batching the requests as instructed, 
+    //batching the max possible number of requests if the instruction is impossible 
     if (queue.empty()) return nullptr;
-    if (queue.front()->id > expected_request_id) return nullptr;
 
-    check_timeouts(gpu, free_at);
+    check_timeouts(gpu, free_at);//? do we need a thread checking for timeouts
+    //? do we need a thread enque requests
 
-    unsigned max_batch_size = batch_lookup[std::min(batch_lookup.size()-1, queue.size())];
+    unsigned max_batch_size = batch_lookup[std::min(16,std::min(num_requests, queue.size()))];
     if (max_batch_size == 0) return nullptr;
 
     uint64_t batch_deadline = queue.front()->deadline;
@@ -119,7 +130,7 @@ RLScheduler::Action* RLScheduler::Model::try_dequeue(GPU* gpu, uint64_t free_at,
 
         batch_size *= 2;
     }
-    action->set_expectations(free_at, estimate(batch_size, clock), clock);
+    action->set_expectations(free_at, estimate(batch_size, clock), clock, earliest, latest);//RL
     action->batch();
 
     return action;
@@ -206,12 +217,13 @@ float RLScheduler::Action::complete(uint64_t now) {
     return successful_requests / total_requests;
 }
 
-void RLScheduler::Action::set_expectations(uint64_t exec_start, uint64_t duration, int clock) {
+//WEI
+void RLScheduler::Action::set_expectations(uint64_t exec_start, uint64_t duration, int clock, uint64_t earliest, uint64_t latest) {
     action->expected_duration = duration;
     action->expected_exec_complete = exec_start + duration;
     action->expected_gpu_clock = clock;
-    action->earliest = util::now();
-    action->latest = std::max(action->expected_exec_complete, action->earliest+RLScheduler::schedule_ahead);
+    action->earliest = earliest;
+    action->latest = std::min(latest,std::max(action->expected_exec_complete, action->earliest+RLScheduler::schedule_ahead)) ;//? latest only
 }
 
 RLScheduler::GPU::GPU() : tracker(RLScheduler::default_clock) {
@@ -234,20 +246,7 @@ void RLScheduler::GPU::send_action(Action* action) {
     if (print_debug) std::cout << ("Worker <--  " + infer->str() + "\n");
 }
 
-void RLScheduler::GPU::check_pending() {
-    uint64_t schedule_until = util::now() + schedule_ahead;
-    uint64_t available;
-    while ((available = tracker.available()) < schedule_until && scheduler->queue.size() > 0) {
-        auto &next = scheduler->queue.front();
-        scheduler->queue.pop();
-
-        Action* action = next.model->try_dequeue(this, available, next.request_id);
-        if (action != nullptr) {
-            send_action(action);
-        }
-    }
-}
-
+//WEI
 void RLScheduler::GPU::handle_error(Action* action, std::shared_ptr<workerapi::ErrorResult> &error) {
     std::cout << ("Worker  --> " + error->str() + "\n");
 
@@ -261,9 +260,13 @@ void RLScheduler::GPU::handle_error(Action* action, std::shared_ptr<workerapi::E
 
     scheduler->printer->log(action->telemetry);
 
+    unsigned batch_size = action->requests.size();//RL
+    scheduler->models[model->id]->pendingqueues[id_batch{worker_id, batch_size }] -= batch_size;//RL
+
     delete action;
 }
 
+//WEI
 void RLScheduler::GPU::handle_success(Action* action, std::shared_ptr<workerapi::InferResult> &result) {
     action->telemetry.set(result);
 
@@ -279,15 +282,35 @@ void RLScheduler::GPU::handle_success(Action* action, std::shared_ptr<workerapi:
 
     scheduler->printer->log(action->telemetry);
 
+    unsigned batch_size = action->requests.size();//RL
+    scheduler->models[model->id]->pendingqueues[id_batch{worker_id, batch_size }] -= batch_size;//RL
+
     delete action;
 }
 
+//WEI
 void RLScheduler::GPU::handle_result(Action* action, std::shared_ptr<workerapi::Result> &result) {
     if (auto error = std::dynamic_pointer_cast<workerapi::ErrorResult>(result)) {
-        handle_error(action, error);
+        this->scheduler->pending_rewards -= 1;//RL
+        handle_error(action, error);//RL
 
     } else if (auto infer = std::dynamic_pointer_cast<workerapi::InferResult>(result)) {
-        handle_success(action, infer);
+        if (action->requests[0]->deadline < util::now() ){// check deadline
+            this->scheduler->pending_rewards -= 1;//RL
+            std::shared_ptr<workerapi::ErrorResult> error;
+            error->id = result->id;
+            error->action_type = result->action_type;
+            error->status = clockworkTimeout;
+            error->action_received = result->action_received;
+            error->result_sent = result->result_sent;
+            error->result_received = result->result_received;
+            error->clock_delta = result->clock_delta;
+            error->message = "Timeout";
+            handle_error(action, error);//RL 
+        }else{
+        this->scheduler->pending_rewards += 1;//RL
+        handle_success(action, infer);//RL
+        }
 
     } else {
         CHECK(false) << "Unexpected response to Infer action" << result->str();
@@ -295,6 +318,7 @@ void RLScheduler::GPU::handle_result(Action* action, std::shared_ptr<workerapi::
     }
 }
 
+//WEI
 unsigned RLScheduler::GPU::load_model_weights() {
     unsigned action_count = 0;
     for (auto &p : scheduler->models) {
@@ -305,10 +329,38 @@ unsigned RLScheduler::GPU::load_model_weights() {
         load->earliest = 0;
         load->latest = UINT64_MAX;
 
+        p.second->modelstate[worker_id] = 2;//RL TODO: will new model be added? 2:W2H
         worker->sendAction(load);
         action_count++;
     }
     return action_count;
+}
+
+//WEI step_infer
+void RLScheduler::GPU::check_pending(unsigned model_id, unsigned num_requests, uint64_t earliest, uint64_t latest) {//RL
+    uint64_t schedule_until = util::now() + schedule_ahead;
+    uint64_t available;
+    if ((available = tracker.available()) < schedule_until &&  scheduler->models[model_id]->modelstate[worker_id] == 1) {
+
+        unsigned requests_processed = 0;
+        while(requests_processed < num_requests && !scheduler->models[model_id]->queue.empty()){
+
+            Action* action = scheduler->models[model_id]->try_dequeue(this, available, num_requests - requests_processed, earliest,  latest);//RL
+
+            if (action != nullptr) {
+                unsigned batch_size = action->requests.size();
+                scheduler->num_pending_requests -= batch_size;
+                scheduler->models[model_id]->pendingqueues[id_batch{worker_id,  batch_size}] += batch_size;
+                send_action(action);
+                requests_processed += batch_size;
+                scheduler->dirty_model_state.add(model.id);
+            }
+
+        }
+    }
+    //TODO what to do when model is not loaded?
+    //cancel and negative reward 
+    //pending requests -- 
 }
 
 void RLScheduler::validate_clockwork_state(ClockworkState &state) {
@@ -339,7 +391,7 @@ void RLScheduler::initialize_models(ClockworkState &state) {
         if (total + model.num_weights_pages < max_pages) {
             total += model.num_weights_pages;
 
-            this->models[model.id] = new Model(model);
+            this->models[model.id] = new Model(model, this);//RL whatsnew: model static status
         }
     }
 
@@ -348,6 +400,7 @@ void RLScheduler::initialize_models(ClockworkState &state) {
               << (total*100)/max_pages << "%)" << std::endl;
 }
 
+//WEI
 void RLScheduler::initialize_gpus(std::vector<network::controller::WorkerConnection*> workers,
                 ClockworkState &state) 
 {
@@ -359,25 +412,35 @@ void RLScheduler::initialize_gpus(std::vector<network::controller::WorkerConnect
             gpu->worker_id = worker.id;
             gpu->gpu_id = gpustate.id;
             gpus.push_back(gpu);
+
+            //RL
+            for (auto model : this->models){  
+                model.modelstate[gpu->worker_id] = 0;//0:W set all models in a gpu to warm since they are not to be loaded
+            }
+            num_gpus++;
+
             std::cout << "Create Worker-" << gpu->worker_id << " GPU-" << gpu->gpu_id << std::endl;
         }
     }
+
     std::cout << "Created " << gpus.size() << " Worker-GPUs" << std::endl;
 }
 
 
-// Called when model loading has completed
+// Called when model loading has completed //WEI
 void RLScheduler::start(std::vector<network::controller::WorkerConnection*> workers,
                     ClockworkState &state) 
 {
     validate_clockwork_state(state);
-    initialize_models(state);
-    initialize_gpus(workers, state);
+    initialize_models(state);//RL
+    initialize_gpus(workers, state);//RL
+    get_complete_state();//RL
 
     this->thread = std::thread(&RLScheduler::run, this);
     threading::initHighPriorityThread(this->thread);
 }
 
+//WEI
 void RLScheduler::handle_request(Request* request) {
     // Enqueue the request to the model
     auto it = models.find(request->request.model_id);
@@ -391,9 +454,10 @@ void RLScheduler::handle_request(Request* request) {
     Model* model = it->second;
     model->enqueue(request);
 
-    queue.push(QueueElement{request->id, model});
+    num_pending_requests++;//RL
 }
 
+//RL
 void RLScheduler::handle_result(std::shared_ptr<workerapi::Result> result) {
     auto it = outstanding_actions.find(result->id);
     CHECK(it != outstanding_actions.end()) 
@@ -402,14 +466,35 @@ void RLScheduler::handle_result(std::shared_ptr<workerapi::Result> result) {
     OutstandingAction o = it->second;
     outstanding_actions.erase(it);
 
-    o.gpu->handle_result(o.action, result);
+    o.gpu->handle_result(o.action, result);//RL
 }
 
+//WEI //RL
+std::vector<Mat> RLScheduler::step(Mat action) {
+    for(unsigned i = 0; i < this->num_gpus; i++){
+        unsigned idx = i * 6;
+        unsigned action_type = action(0,idx);
+        unsigned worker_id = action(0,idx+1);//one worker has one gpu by default  
+        unsigned model_id = action(0,idx+2);
+        unsigned num_requests = action(0,idx+3) + 1;
+        uint64_t earliest = action(0,idx+4);
+        uint64_t latest = action(0,idx+5);
+
+        if(action_type == 1){// NULL = 0,INFER = 1,CANCEL = 2,LOAD_WEIGHTS = 3,EVICT_WEIGHTS = 4
+            gpus[worker_id]->check_pending(model_id, num_requests, earliest, latest);//RL
+        }
+
+
+    }
+    return {get_state(), get_rewards(), false, {}};//TODO
+}
+
+//WEI
 void RLScheduler::run() {
     // Load weights for all models
     unsigned outstanding_loads = 0;
     for (GPU* gpu : gpus) {
-        outstanding_loads += gpu->load_model_weights();
+        outstanding_loads += gpu->load_model_weights();//RL
     }
 
     // Wait for the weights to load
@@ -424,43 +509,45 @@ void RLScheduler::run() {
                          << result->str();
         }
     }
+    //RL set model_state hot
+    for (auto &model : models){
+        for(int i = 0; i < num_gpus; i ++){
+            model.modelstate[i] = 1;
+        }
+        dirty_model_state.add(model.id);
+    }
 
     // Create and start the printer thread
     printer = ControllerActionTelemetry::log_and_summarize(actions_filename, print_interval);
 
     //TODO:
-    //init gym RL env here: using state info
-    //Define actiontype
-    //obs = env.reset()
-    //while(true){
-    //  action, _states = model.predict(obs)
-    //  obs, rewards, dones, info = env.step(action) # lock?
-    //  total_reward += rewards
+    //init gym RL env here:
+    bool training = false;
+    std::unique_ptr<Env> wrapped_env = std::make_unique<ClockworkEnv>(this);
+    EnvNormalize env{std::move(wrapped_env),training};
+    const std::string final_graph_path{"./exp/ppo_cpp/resources/ppo2_graph.meta.txt"};
+    PPO2 algorithm {final_graph_path,env,
+                    .99,num_batch_steps.Get(),entropy.Get(),learning_rate.Get(),.5,.5,.95,32,num_epochs.Get(),clip_range.Get(),-1,tb_path
+    };
 
-    //}
 
-
-    // Start processing actions + results
-    /*
-    unsigned start = 0;
-    while (true) {
-        Request* request;
-        while (request_queue.try_pop(request)) {
-            handle_request(request);
-        }
-
-        std::shared_ptr<workerapi::Result> result;
-        while (result_queue.try_pop(result)) {
-            handle_result(result);
-        }
-
-        for (unsigned i = 0; i < gpus.size(); i++) {
-            gpus[(i + start) % gpus.size()]->check_pending();
-        }
-        start = (start + 1) % gpus.size();
+    while(true){
+      Request* request;
+      while (request_queue.try_pop(request)) {
+          handle_request(request);//RL  wrap requests into model specific queue and scheduler queue
+      }
+      
+      std::shared_ptr<workerapi::Result> result;
+      while (result_queue.try_pop(result)) {
+          handle_result(result);//RL
+      }  
+      
+      Mat action = algorithm.eval(get_state()); 
+      std::vector<Mat> outputs  = env.step(action); // lock?
+      Mat obs = std::move(outputs[0]);
+      total_rewards += outputs[1];
+      
     }
-
-    */
 }
 
 // The actual scheduler interface implementation, invoked by worker network thread
@@ -478,6 +565,86 @@ void RLScheduler::clientInfer(clientapi::InferenceRequest &request,
     if (print_debug) std::cout << ("Client  --> " + request.str() + "\n");
 
     request_queue.push(new Request(request, callback));
+}
+
+uint64_t RLScheduler::get_rewards(){
+    uint64_t rewards = pending_rewards;
+    pending_rewards = 0;
+    return rewards;
+}
+
+void RLScheduler::get_complete_state(){//WEI
+    int elements_per_model = 9 + 4 * num_gpus + 5 * num_gpus;
+    int num_models = models.size();
+    backendstate = Mat::Zero(1,elements_per_model * num_models);// zero intinialization
+    for(int i = 0; i < num_models; i ++){
+        //model weight in MB, input size in KB, output size in KB
+        int idx = elements_per_model * i
+        Model* model = models[i];
+        backendstate(0,idx) = model->weights_size;
+        backendstate(0,idx+1) = model->input_size;
+        backendstate(0,idx+2) = model->output_size;
+        //tranfer and execution times in ms
+        backendstate(0,idx+3) = model->weights_transfer_time;
+        backendstate(0,idx+4) = model->estimate(1, model->gpu->tracker.clock());
+        backendstate(0,idx+5) = model->estimate(2, model->gpu->tracker.clock());
+        backendstate(0,idx+6) = model->estimate(4, model->gpu->tracker.clock());
+        backendstate(0,idx+7) = model->estimate(8, model->gpu->tracker.clock());
+        backendstate(0,idx+8) = model->estimate(16, model->gpu->tracker.clock());
+
+        //4 model states (hot, cold, hot2cold, cold2hot)
+        for(int j = 0; j < num_gpus; j ++){
+            uint64_t modelstate = model->modelstate[j];
+            backendstate(0,idx+9+j) = modelstate == 0 ? 1:0;
+            backendstate(0,idx+9+j+1) = modelstate == 1 ? 1:0;
+            backendstate(0,idx+9+j+2) = modelstate == 2 ? 1:0;
+            backendstate(0,idx+9+j+3) = modelstate == 3 ? 1:0;
+        }
+
+        //requests profile for each batch size, all zero for initial stage
+
+    }
+}
+
+Mat RLScheduler::get_state(){
+    int elements_per_model = 9 + 4 * num_gpus + 5 * num_gpus;
+    for(auto model_id : dirty_model_state){
+        //model weight in MB, input size in KB, output size in KB
+        int idx = elements_per_model * model_id
+        Model* model = models[model_id];
+
+        //tranfer and execution times in ms
+        backendstate(0,idx+4) = model->estimate(1, model->gpu->tracker.clock());
+        backendstate(0,idx+5) = model->estimate(2, model->gpu->tracker.clock());
+        backendstate(0,idx+6) = model->estimate(4, model->gpu->tracker.clock());
+        backendstate(0,idx+7) = model->estimate(8, model->gpu->tracker.clock());
+        backendstate(0,idx+8) = model->estimate(16, model->gpu->tracker.clock());
+
+        //4 model states (hot, cold, hot2cold, cold2hot)
+        for(int j = 0; j < num_gpus; j ++){
+            uint64_t modelstate = model->modelstate[j];
+            backendstate(0,idx+9+j) = modelstate == 0 ? 1:0;
+            backendstate(0,idx+9+j+1) = modelstate == 1 ? 1:0;
+            backendstate(0,idx+9+j+2) = modelstate == 2 ? 1:0;
+            backendstate(0,idx+9+j+3) = modelstate == 3 ? 1:0;
+        }
+
+        for(int k = 0; k < num_gpus; k ++){
+            // requests profile for each batch size
+            current_idx = (idx + 9) + (j + 4) + (5 * k)
+
+            backendstate(0,current_idx) = model->pendingqueues(id_batch{num_gpus,1});
+            backendstate(0,current_idx + 1) = model->pendingqueues(id_batch{num_gpus,2});
+            backendstate(0,current_idx + 2) = model->pendingqueues(id_batch{num_gpus,4});
+            backendstate(0,current_idx + 3) = model->pendingqueues(id_batch{num_gpus,8});
+            backendstate(0,current_idx + 4) = model->pendingqueues(id_batch{num_gpus,16});
+
+        }
+
+    }
+
+    dirty_model_state = std::set();
+    return backendstate;
 }
 
 }
